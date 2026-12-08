@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ccloud-tes"
+version = "0.1.0"
+description = "GA4GH TES server that runs each task on its own Carolina Cloud VM"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = ["boto3", "httpx", "starlette", "uvicorn"]
+
+[project.optional-dependencies]
+miniwdl = ["miniwdl>=1.16,<2"]
+test = ["pytest", "miniwdl>=1.16,<2"]
+
+[project.scripts]
+ccloud-tes = "ccloud_tes.__main__:main"
+
+[project.entry-points."miniwdl.plugin.container_backend"]
+tes = "ccloud_tes.miniwdl:TesContainer"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ccloud_tes"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["e2e: runs real tasks in Apple containers (macOS only, slow)"]
+addopts = "-m 'not e2e'"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+ignore = ["PLW1510", "SIM102"]
