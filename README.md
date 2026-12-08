@@ -4,6 +4,8 @@ Runs WDL tasks on [Carolina Cloud](https://carolinacloud.io), one short-lived VM
 
 `ccloud-tes` is a local server for the [GA4GH Task Execution Service (TES)](https://github.com/ga4gh/task-execution-schemas) API. [Sprocket](https://github.com/stjude-rust-labs/sprocket) uses it through its built-in TES backend, and [miniwdl](https://github.com/chanzuckerberg/miniwdl) through a plugin in this package. Task files pass through a Carolina Cloud burst bucket.
 
+On each VM, [Funnel](https://github.com/calypr/funnel) transfers the task's files and runs its containers.
+
 > **Early version.** It has run small Sprocket and miniwdl workflows on Carolina Cloud, but no large or long ones.
 
 This is an independent project. It isn't affiliated with, endorsed by or supported by Carolina Cloud.
@@ -110,7 +112,7 @@ The plugin supports `cpu`, `memory`, `disks`, `docker`/`container`, `preemptible
 | RAM | as requested, plus 1 GiB | 3 GiB |
 | Disk | the larger of 2 × requested and 2 × inputs + 20 GiB, plus 20 GiB | 40 GiB or more |
 
-Requested disk is doubled because outputs are copied on the VM before they're uploaded.
+**Request the disk space your task needs, as you would on any other backend.** The server doubles it for you, because Funnel copies outputs on the VM before uploading them. The doubled size counts towards your account's disk limit.
 
 Tasks wait in order until they fit within your account's limits.
 
@@ -182,4 +184,6 @@ The end-to-end tests need Apple's `container`, `sprocket` and `cloud-copy`. They
 
 ## License
 
-[MIT](LICENSE). One command is adapted from [Funnel](https://github.com/calypr/funnel), also MIT. Its copyright notice is in [NOTICE](NOTICE).
+[MIT](LICENSE).
+
+[Funnel](https://github.com/calypr/funnel), also MIT, isn't included in this repository. Each VM downloads it from Funnel's own releases. One command in this repository is adapted from Funnel's code, and its copyright notice is in [NOTICE](NOTICE).
