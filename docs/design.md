@@ -1,6 +1,6 @@
 # Design
 
-`ccloud-tes` accepts tasks through the GA4GH Task Execution Service (TES) API and runs each one on its own short-lived Carolina Cloud VM. Setup and use are covered in the [README](../README.md).
+`ccloud-tes` accepts tasks through the [GA4GH Task Execution Service (TES)](https://github.com/ga4gh/task-execution-schemas) API and runs each one on its own short-lived Carolina Cloud VM. Setup and use are covered in the [README](../README.md).
 
 ```text
 Sprocket ───────────┐               Carolina Cloud API + ssh
