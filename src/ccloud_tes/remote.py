@@ -1,4 +1,4 @@
-"""Set up a VM over SSH and run the Funnel worker on it."""
+"""Set up a VM over SSH and run the worker on it."""
 
 from __future__ import annotations
 
@@ -10,25 +10,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-FUNNEL_VERSION = "v0.12.3"
-FUNNEL_URL = (
-    "https://github.com/calypr/funnel/releases/download/"
-    f"{FUNNEL_VERSION}/funnel-linux-ARCH-{FUNNEL_VERSION}.tar.gz"
-)
-FUNNEL_SHA256 = {
-    "AMD64": "60ab4f8d337a1ce6ce302d9ef22f4834944a71aa557ef36bc3b0ac840991e172",
-    "ARM64": "01c57611a8627781400cab6a17ce84fc2b5e782c9c39b3a14fd62dfcf1fe9184",
-}
 HOME = "/var/lib/ccloud-tes"
-
-# Funnel's default, minus `--read-only` and the in-memory /tmp: tasks may install packages and
-# write large temporary files.
-RUN_COMMAND = (
-    "run -i {{.GPUArgs}} {{if .RemoveContainer}}--rm{{end}} {{.GetEnvArgs}} "
-    "{{if .Name}}--name {{.Name}}{{end}} {{if .Workdir}}--workdir {{.Workdir}}{{end}} "
-    "{{range .Volumes}}--volume {{.HostPath}}:{{.ContainerPath}}:"
-    "{{if .Readonly}}ro{{else}}rw{{end}} {{end}}{{.Image}} {{.Command}}"
-)
 
 
 class SshDown(Exception):
@@ -64,21 +46,6 @@ def ssh_target(ssh_command: str) -> list[str]:
     if not host:
         raise RemoteError(f"unexpected ssh_command from the API: {ssh_command!r}")
     return [*args, "--", host]
-
-
-def funnel_config(endpoint: str, region: str) -> dict[str, Any]:
-    return {
-        "AmazonS3": {"Disabled": False, "AWSConfig": {"Endpoint": endpoint, "Region": region}},
-        "Worker": {
-            "WorkDir": f"{HOME}/work",
-            "Container": {
-                "DriverCommand": f"python3 {HOME}/agent.py docker",
-                "RunCommand": RUN_COMMAND,
-                "PullCommand": "image inspect {{.Image}}",  # the agent has already pulled it
-                "StopCommand": "rm -f {{.Name}}",
-            },
-        },
-    }
 
 
 class Remote:
@@ -120,11 +87,8 @@ class Remote:
         self._run("true", timeout=30)
 
     def setup(self) -> None:
-        values = {"FUNNEL_URL": FUNNEL_URL}
-        values |= {f"FUNNEL_SHA256_{arch}": value for arch, value in FUNNEL_SHA256.items()}
         files = resources.files("ccloud_tes")
-        script = "".join(f"{k}={shlex.quote(v)}\n" for k, v in values.items())
-        script += files.joinpath("setup.sh").read_text()
+        script = files.joinpath("setup.sh").read_text()
         # a file, not `bash -s`: programs the script starts could otherwise read the rest of it
         load = 'f=$(mktemp) && cat >"$f" && sudo -n bash "$f" </dev/null; c=$?; rm -f "$f"; exit $c'
         self._run(load, script, timeout=1800)
@@ -134,5 +98,5 @@ class Remote:
     def start(self, job: dict[str, Any]) -> None:
         self._run(f"sudo -n python3 {HOME}/agent.py start", json.dumps(job))
 
-    def poll(self, offset: int) -> dict[str, Any]:
-        return json.loads(self._run(f"sudo -n python3 {HOME}/agent.py poll {offset}"))
+    def poll(self) -> dict[str, Any]:
+        return json.loads(self._run(f"sudo -n python3 {HOME}/agent.py poll"))

@@ -4,8 +4,6 @@ Runs WDL tasks on [Carolina Cloud](https://carolinacloud.io), one short-lived VM
 
 `ccloud-tes` is a local server for the [GA4GH Task Execution Service (TES)](https://github.com/ga4gh/task-execution-schemas) API. [Sprocket](https://github.com/stjude-rust-labs/sprocket) uses it through its built-in TES backend, and [miniwdl](https://github.com/chanzuckerberg/miniwdl) through a plugin in this package. Task files pass through a Carolina Cloud burst bucket.
 
-On each VM, [Funnel](https://github.com/calypr/funnel) transfers the task's files and runs its containers.
-
 > **Early version.** It has run small Sprocket and miniwdl workflows on Carolina Cloud, but no large or long ones.
 
 This is an independent project. It isn't affiliated with, endorsed by or supported by Carolina Cloud.
@@ -43,6 +41,10 @@ The server prints the bucket's endpoint and region, which miniwdl needs.
 
 Nothing else limits this. `--max-hours` is only enforced while the server runs, and a Carolina Cloud VM that powers itself off is started again within seconds. If you can't start the server, find the VMs with `ccloud list` (their names start with `tes-`) and remove them with `ccloud destroy`.
 
+### Upgrading
+
+Let running tasks finish before you upgrade. The server won't start if it finds a running task from a version it can't take over from.
+
 ## Sprocket
 
 With the server running, in bash or zsh:
@@ -62,6 +64,7 @@ sprocket config -c <(ccloud-tes sprocket-config --bucket my-burst-bucket) resolv
 Your own `sprocket.toml` still applies, so you can keep other settings there.
 
 - **GPU tasks run without a GPU.** Sprocket doesn't pass GPU requests to TES, so the server can't refuse them.
+- **Avoid returning an input as a task output.** Inputs linked into the work folder aren't uploaded again, so Sprocket won't find them there. A `File` output fails, while `File?` and `glob()` outputs leave the file out without an error. Use the original input in later steps instead.
 - **Press Ctrl-C twice to cancel.** After the first, Sprocket waits for running tasks to finish.
 - **Outputs stay in the bucket.** Copy them with [`cloud-copy`](https://crates.io/crates/cloud-copy):
 
@@ -110,9 +113,9 @@ The plugin supports `cpu`, `memory`, `disks`, `docker`/`container`, `preemptible
 | --- | --- | --- |
 | vCPU | as requested | 1 |
 | RAM | as requested, plus 1 GiB | 3 GiB |
-| Disk | the larger of 2 × requested and 2 × inputs + 20 GiB, plus 20 GiB | 40 GiB or more |
+| Disk | the larger of the request and 2 × inputs + 20 GiB, plus 20 GiB | 40 GiB or more |
 
-**Request the disk space your task needs, as you would on any other backend.** The server doubles it for you, because Funnel copies outputs on the VM before uploading them. The doubled size counts towards your account's disk limit.
+**Request the disk space your task needs for its inputs, outputs and temporary files.** The extra 20 GiB is for the operating system and the task's image.
 
 Tasks wait in order until they fit within your account's limits.
 
@@ -170,14 +173,16 @@ VMs also keep billing while the server is stopped. See [Stopping the server](#st
 - One bucket per server. Other inputs must be public `http://` or `https://` URLs.
 - No GPUs or private images.
 - Empty directories in task outputs are lost, because S3 doesn't store them.
-- Links and special files that can't be uploaded, such as a link to a program in the task's image, are left out of the outputs.
+- The task's whole work folder is uploaded, including scratch files. Write those to `/tmp` to keep them out of the bucket.
+- Some links and special files in the work folder aren't uploaded: links to the task's inputs, broken links, links into the task's image, sockets and pipes. `ccloud-tes show` lists them.
+- Output paths in a TES request can't contain wildcards. WDL's `glob()` works.
 
 ## Development
 
 ```sh
 uv venv && uv pip install -e '.[test]' ruff
-.venv/bin/pytest           # offline, a few seconds
-.venv/bin/pytest -m e2e    # about 8 minutes
+.venv/bin/pytest           # offline, about 30 seconds
+.venv/bin/pytest -m e2e    # about 13 minutes
 ```
 
 The end-to-end tests need Apple's `container`, `sprocket` and `cloud-copy`. They use a fake Carolina Cloud API and never contact the real one. The design is in [docs/design.md](docs/design.md).
@@ -185,5 +190,3 @@ The end-to-end tests need Apple's `container`, `sprocket` and `cloud-copy`. They
 ## License
 
 [MIT](LICENSE).
-
-[Funnel](https://github.com/calypr/funnel), also MIT, isn't included in this repository. Each VM downloads it from Funnel's own releases. One command in this repository is adapted from Funnel's code, and its copyright notice is in [NOTICE](NOTICE).

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import posixpath
 import re
 import secrets
 import time
@@ -28,6 +29,9 @@ UPLOAD_ACTIONS = [
     "CompleteMultipartUpload",
     "AbortMultipartUpload",
 ]
+
+
+EXECUTOR_PATHS = ("stdin", "stdout", "stderr", "workdir")
 
 
 class AccessError(Exception):
@@ -53,6 +57,10 @@ def split_s3(url: str) -> tuple[str, str]:
 
 def join_s3(bucket: str, key: str) -> str:
     return f"s3://{bucket}/{quote(key)}"
+
+
+def tidy(path: str) -> str:
+    return "/" + posixpath.normpath(path).strip("/")
 
 
 def guess_region(endpoint: str) -> str:
@@ -212,47 +220,77 @@ class Access:
 
     def worker_task(
         self, task_id: str, request: dict[str, Any], seconds: int
-    ) -> tuple[dict[str, Any], dict[str, str]]:
-        """Build the task for the Funnel worker, and the S3 credentials it uploads with."""
+    ) -> tuple[dict[str, Any], dict[str, str | None]]:
+        """Build the task for the worker, and the S3 access it uploads with."""
         inputs: list[dict[str, Any]] = []
-        volumes = list(request.get("volumes") or [])
+        volumes = [tidy(v) for v in request.get("volumes") or []]
         for item in request.get("inputs") or []:
             if not item.get("url"):
-                inputs.append({k: item[k] for k in ("path", "content")})
+                inputs.append({"path": tidy(item["path"]), "content": item["content"]})
                 continue
-            files = self._expand(item)
-            if not files:
-                volumes.append(item["path"])  # an empty folder still has to exist
-            for f in files:
+            if item.get("type") == "DIRECTORY":
+                volumes.append(tidy(item["path"]))  # even an empty folder has to exist
+            for f in self._expand(item):
                 url = f.get("url") or self.s3.generate_presigned_url(
                     "get_object",
                     Params={"Bucket": self.bucket.name, "Key": f["key"]},
                     ExpiresIn=seconds,
                 )
-                inputs.append({"url": url, "path": f["path"], "type": "FILE"})
+                # a public URL's size comes from a HEAD request, which can be wrong
+                size = f["size"] if "key" in f else None
+                inputs.append({"url": url, "path": tidy(f["path"]), "size": size})
 
         outputs, prefixes, objects = [], [], []
         for item in request.get("outputs") or []:
             _, key = split_s3(item["url"])
-            if item.get("type") == "DIRECTORY" or item.get("path_prefix"):
-                prefixes.append(key.rstrip("/") + "/")
+            kind = item.get("type") or "FILE"
+            if kind == "DIRECTORY":
+                key = key.rstrip("/") + "/"
+                prefixes.append(key)
             else:
                 objects.append(key)
-            # Funnel uses the key as written, without decoding it
-            outputs.append({**item, "url": f"s3://{self.bucket.name}/{key}"})
+            outputs.append({"path": tidy(item["path"]), "key": key, "type": kind})
 
         task = {
             "id": task_id,
             "inputs": inputs,
             "outputs": outputs,
             "volumes": volumes,
-            "executors": request["executors"],
+            "executors": [
+                {**e, **{k: tidy(e[k]) for k in EXECUTOR_PATHS if e.get(k)}}
+                for e in request["executors"]
+            ],
         }
         if self.scoped:
             creds = r2_upload_credentials(self.bucket, prefixes, objects, seconds)
+            access_key, secret_key, token = creds.values()
         else:
-            creds = {
-                "AWS_ACCESS_KEY_ID": self.bucket.access_key,
-                "AWS_SECRET_ACCESS_KEY": self.bucket.secret_key,
-            }
-        return task, creds
+            access_key, secret_key, token = self.bucket.access_key, self.bucket.secret_key, None
+        return task, {
+            "endpoint": self.bucket.endpoint,
+            "region": self.bucket.region,
+            "bucket": self.bucket.name,
+            "access_key": access_key,
+            "secret_key": secret_key,
+            "token": token,
+        }
+
+    def lost(self, request: dict[str, Any], uploaded: list[dict[str, Any]]) -> list[str]:
+        """Compare what the worker uploaded with the bucket. Returns paths that don't match."""
+        found: dict[str, int] = {}
+        try:
+            for item in request.get("outputs") or []:
+                _, key = split_s3(item["url"])
+                if item.get("type") == "DIRECTORY":
+                    objects = list_keys(self.s3, self.bucket.name, key.rstrip("/") + "/")
+                    found.update({o["Key"]: o["Size"] for o in objects})
+                elif any(u["key"] == key for u in uploaded):
+                    try:
+                        head = self.s3.head_object(Bucket=self.bucket.name, Key=key)
+                        found[key] = head["ContentLength"]
+                    except ClientError as e:
+                        if e.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                            raise
+        except (ClientError, BotoCoreError) as e:
+            raise AccessError(f"can't check the task's outputs in the bucket: {e}") from e
+        return [u["path"] for u in uploaded if found.get(u["key"]) != u["size"]]

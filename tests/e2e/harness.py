@@ -48,6 +48,7 @@ class Cloud:
         self.specs: list[dict] = []
         self.keys = {"access_key": access_key, "secret_key": secret_key}
         self.endpoint = endpoint
+        self.disk = ""  # size of new VMs' task folder, such as "600m". Empty: no limit.
         cloud = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -109,7 +110,7 @@ class Cloud:
         name = spec["name"]
         try:
             args = ["--cpus", "2", "--memory", "2G", "--dns", "1.1.1.1", "--cap-add", "ALL"]
-            env = ["--env", f"PUBLIC_KEY={spec['public_key']}"]
+            env = ["--env", f"PUBLIC_KEY={spec['public_key']}", "--env", f"DISK={self.disk}"]
             container("run", "-d", "--name", name, *args, *env, VM_IMAGE)
             vm.update(ssh_command=f"ssh -p 22 ccloud@{address(name)}", state="running")
         except (RuntimeError, ValueError) as e:
@@ -200,6 +201,12 @@ class Stack:
         headers = {"Authorization": f"Bearer {self.token}"}
         params = {"view": "FULL"}
         return httpx.get(self.service + "tasks", params=params, headers=headers).json()["tasks"]
+
+    def submit(self, task: dict) -> str:
+        headers = {"Authorization": f"Bearer {self.token}"}
+        reply = httpx.post(self.service + "tasks", json=task, headers=headers)
+        assert reply.is_success, reply.text
+        return reply.json()["id"]
 
     def keys(self, prefix: str = "") -> list[str]:
         found = self.s3.list_objects_v2(Bucket=BUCKET, Prefix=prefix).get("Contents", [])

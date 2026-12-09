@@ -91,3 +91,25 @@ def test_show_includes_cost(tmp_path, capsys):
     assert "vm_estimated_cost_usd: 0.0000" in capsys.readouterr().out
     cli.main(["show", "--state-dir", str(tmp_path), "t1", "--json"])
     assert json.loads(capsys.readouterr().out)["cost"]["vm_lifetime_seconds"] == 0
+
+
+def test_tasks_from_an_older_version(tmp_path, monkeypatch):
+    """The server won't start while an older version's task is on a VM, and leaves it alone."""
+    monkeypatch.delenv("CCLOUD_API_KEY", raising=False)
+    serve = ["serve", "--bucket", "bkt", "--state-dir", str(tmp_path)]
+    store = Store(tmp_path / "tasks.db")
+    for task, stage in (("t1", "started"), ("t2", "booting"), ("t3", "started")):
+        store.add_task(task, {})
+        store.add_vm(task, f"tes-{task}", {})
+        store.update_vm(task, stage=stage)
+    store.set_state("t3", "RUNNING", {"_final": "COMPLETE"})  # only its VM is left to destroy
+    for _ in range(2):
+        with pytest.raises(SystemExit, match=r"can't follow them: t1\."):
+            cli.main(serve)
+    store.set_state("t1", "COMPLETE")
+    with pytest.raises(SystemExit, match="CCLOUD_API_KEY"):
+        cli.main(serve)
+    store.set_state("t2", "RUNNING")
+    store.update_vm("t2", stage="started")  # by this version
+    with pytest.raises(SystemExit, match="CCLOUD_API_KEY"):
+        cli.main(serve)

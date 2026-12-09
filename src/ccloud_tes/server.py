@@ -15,7 +15,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
 from . import sizing
-from .access import split_s3
+from .access import split_s3, tidy
 from .runner import Runner
 from .store import TERMINAL
 
@@ -39,6 +39,12 @@ def _absolute(path: Any, what: str) -> None:
     _need(ok, f"{what} must be an absolute path: {path!r}")
 
 
+def _in_folder(path: Any, what: str) -> None:
+    """Its folder is mounted in the container, and / can't be."""
+    _absolute(path, what)
+    _need(tidy(path).count("/") > 1, f"{what} can't be directly in /: {path!r}")
+
+
 def _dicts(body: dict[str, Any], name: str) -> list[dict[str, Any]]:
     items = body.get(name) or []
     ok = isinstance(items, list) and all(isinstance(i, dict) for i in items)
@@ -60,9 +66,19 @@ def clean_request(body: Any, bucket: str) -> dict[str, Any]:
         executor["image"] = image.removeprefix("docker://")
         ok = isinstance(command, list) and command and all(isinstance(c, str) for c in command)
         _need(ok, "each executor needs a command, as a list of strings")
+        for key in ("stdout", "stderr"):
+            if executor.get(key):
+                _in_folder(executor[key], key)
+        for key in ("stdin", "workdir"):
+            if executor.get(key):
+                _absolute(executor[key], key)
+        env = executor.get("env") or {}
+        ok = isinstance(env, dict) and all(isinstance(v, str) for v in env.values())
+        _need(ok, "env must map strings to strings")
 
     for item in _dicts(task, "inputs"):
         _absolute(item.get("path"), "input path")
+        _need(tidy(item["path"]) != "/", "an input path can't be /")
         url = item.get("url")
         if not url:
             _need(item.get("content"), f"input {item['path']} needs a url or content")
@@ -74,7 +90,16 @@ def clean_request(body: Any, bucket: str) -> dict[str, Any]:
             _need(urlsplit(url).scheme in ("http", "https"), f"unsupported input URL: {url}")
 
     for item in _dicts(task, "outputs"):
-        _absolute(item.get("path"), "output path")
+        path, kind = item.get("path"), item.get("type") or "FILE"
+        _need(kind in ("FILE", "DIRECTORY"), f"unknown output type: {kind}")
+        if kind == "FILE":
+            _in_folder(path, "output path")
+        _absolute(path, "output path")
+        _need(tidy(path) != "/", "an output path can't be /")
+        _need(
+            not item.get("path_prefix") and not set("*?[") & set(path),
+            f"wildcards in output paths aren't supported: {path}",
+        )
         url = item.get("url") or ""
         ok = url.startswith("s3://") and split_s3(url)[0] == bucket and split_s3(url)[1].strip("/")
         _need(ok, f"output URL must be a path in s3://{bucket}/: {url!r}")
@@ -83,6 +108,7 @@ def clean_request(body: Any, bucket: str) -> dict[str, Any]:
     _need(isinstance(volumes, list), "volumes must be a list")
     for volume in volumes:
         _absolute(volume, "volume")
+        _need(tidy(volume) != "/", "a volume can't be /")
 
     tags = task.get("tags") or {}
     ok = isinstance(tags, dict) and all(isinstance(v, str) for v in tags.values())
