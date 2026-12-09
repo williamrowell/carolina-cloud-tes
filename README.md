@@ -4,7 +4,7 @@ Runs WDL tasks on [Carolina Cloud](https://carolinacloud.io), one short-lived VM
 
 `ccloud-tes` is a local server for the [GA4GH Task Execution Service (TES)](https://github.com/ga4gh/task-execution-schemas) API. [Sprocket](https://github.com/stjude-rust-labs/sprocket) uses it through its built-in TES backend, and [miniwdl](https://github.com/chanzuckerberg/miniwdl) through a plugin in this package. Task files pass through a Carolina Cloud burst bucket.
 
-> **Early version.** It has run small Sprocket and miniwdl workflows on Carolina Cloud, but no large or long ones.
+> **Early version.** On Carolina Cloud, it has run small Sprocket and miniwdl workflows, and one Sprocket workflow with 20 GB files. It hasn't run large numbers of tasks, or tasks that take hours.
 
 This is an independent project. It isn't affiliated with, endorsed by or supported by Carolina Cloud.
 

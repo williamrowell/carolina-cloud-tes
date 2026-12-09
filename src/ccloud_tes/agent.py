@@ -22,12 +22,14 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 HOME = os.environ.get("CCLOUD_TES_HOME", "/var/lib/ccloud-tes")
-AT_ONCE = 8  # files transferred at the same time
-TRIES = 5  # for each file
+UPLOADS = 8  # files at the same time
+DOWNLOADS = 16  # connections at the same time
+TRIES = 5  # for each file, or part of one
 PAUSE = 5  # seconds before the second try, doubled for each one after that
 TAIL = 10_000  # bytes of stdout and stderr to show while a task runs
 MAX_NOTES = 100
 MB = 1 << 20
+PART = 32 * MB  # larger files are split up, because a single connection to R2 is slow
 
 
 class Failed(Exception):
@@ -228,6 +230,31 @@ def download(url, target, size, name):
     retry(attempt, f"couldn't download input {name}")
 
 
+def download_part(url, target, start, size, name, version):
+    """Download up to PART bytes of a file into place. `version` is shared by the file's parts."""
+    at, end = start, min(start + PART, size)
+
+    def attempt():
+        nonlocal at
+        headers = {"User-Agent": "ccloud-tes", "Range": f"bytes={at}-{end - 1}"}
+        with urlopen(Request(url, headers=headers), timeout=60) as reply, open(target, "r+b") as f:
+            span, _, whole = (reply.headers.get("Content-Range") or "").partition("/")
+            if reply.status != 206 or span != f"bytes {at}-{end - 1}":
+                raise OSError("the bucket didn't return the requested part")
+            etag = reply.headers.get("ETag")
+            if whole != str(size) or version.setdefault("etag", etag) != etag:
+                raise Failed(f"input {name} changed after the task started")
+            f.seek(at)
+            while block := reply.read(MB):
+                f.write(block)
+                f.flush()
+                at += len(block)
+        if at != end:
+            raise OSError(f"got {at - start} of {end - start} bytes")
+
+    retry(attempt, f"couldn't download input {name}")
+
+
 def inside(item, folder):
     return item == folder or item.startswith(folder + "/")
 
@@ -407,23 +434,33 @@ class Worker:
         for folder in within:
             if any(inside(folder, f) for f in self.folders):
                 os.makedirs(self.host(folder), exist_ok=True)
-        pool = ThreadPoolExecutor(AT_ONCE)
-        jobs = [pool.submit(self.fetch, item) for item in self.task["inputs"]]
+        pool = ThreadPoolExecutor(DOWNLOADS)
+        jobs = [job for item in self.task["inputs"] for job in self.fetch(item, pool)]
         done, _ = wait(jobs, return_when=FIRST_EXCEPTION)
         pool.shutdown(wait=False, cancel_futures=True)
         for job in done:
             job.result()
+        for item in self.task["inputs"]:
+            if "url" in item:
+                st = os.stat(self.host(item["path"]))
+                self.downloaded[st.st_dev, st.st_ino] = (item["path"], st.st_size, st.st_mtime_ns)
 
-    def fetch(self, item):
+    def fetch(self, item, pool):
+        """Start downloading an input. Returns the jobs to wait for."""
         target = self.host(item["path"])
         os.makedirs(os.path.dirname(target), exist_ok=True)
         if "url" not in item:
             with open(target, "w", encoding="utf-8", newline="") as f:
                 f.write(item["content"])
-            return
-        download(item["url"], target, item["size"], item["path"])
-        st = os.stat(target)
-        self.downloaded[st.st_dev, st.st_ino] = (item["path"], st.st_size, st.st_mtime_ns)
+            return []
+        url, size, name = item["url"], item["size"], item["path"]
+        if size is None or size <= PART:
+            return [pool.submit(download, url, target, size, name)]
+        with open(target, "wb") as f:
+            f.truncate(size)
+        version = {}
+        starts = range(0, size, PART)
+        return [pool.submit(download_part, url, target, s, size, name, version) for s in starts]
 
     def open_log(self, inner, spare):
         if not inner:
@@ -558,7 +595,7 @@ class Worker:
             self.uploaded.append({"path": inner, "key": key, "size": size})
             return None
 
-        with ThreadPoolExecutor(AT_ONCE) as pool:
+        with ThreadPoolExecutor(UPLOADS) as pool:
             errors = [e for e in pool.map(send, files) if e]
         if errors:
             more = f" (and {len(errors) - 5} more)" if len(errors) > 5 else ""

@@ -79,10 +79,12 @@ class Web:
                     return
                 data, start = web.files[name], 0
                 etag = f'"{hash(data)}"'
-                if asked and self.headers.get("If-Range") == etag:
-                    start = int(asked[6:-1])
+                whole = len(data)
+                if asked and self.headers.get("If-Range", etag) == etag:
+                    first, _, last = asked[6:].partition("-")
+                    start, data = int(first), data[: int(last) + 1 if last else None]
                     self.send_response(206)
-                    self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+                    self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{whole}")
                 else:
                     self.send_response(200)
                 if not web.plain:
@@ -315,6 +317,41 @@ def test_download_keeps_failing(vm, web):
     result = vm.run("true", inputs=[vm.input("/w/in", b"x" * 100)])
     assert result["state"] == "SYSTEM_ERROR" and not vm.calls("run")
     assert result["error"] == "couldn't download input /w/in: got 5 of 100 bytes"
+
+
+@pytest.mark.parametrize("size", [101, 110, 111])
+def test_large_input_is_downloaded_in_parts(vm, web, monkeypatch, size):
+    monkeypatch.setattr(agent, "PART", 10)
+    web.cut = [3, 0, 7]
+    data = bytes(range(size))
+    result = vm.run("ln ../in x; cp ../in y", inputs=[vm.input("/w/in", data)])
+    assert result["state"] == "COMPLETE" and web.uploads == {"o/work/y": data}
+    asked = [r[2] for r in web.requests if r[0] == "GET"]
+    assert {"bytes=0-9", f"bytes={(size - 1) // 10 * 10}-{size - 1}"} <= set(asked)
+    assert len(asked) == len(range(0, size, 10)) + 3
+
+
+def test_large_input_keeps_failing(vm, web, monkeypatch):
+    monkeypatch.setattr(agent, "PART", 10)
+    web.cut = [0] * 100
+    result = vm.run("true", inputs=[vm.input("/w/in", bytes(25))])
+    assert result["state"] == "SYSTEM_ERROR" and not vm.calls("run")
+    assert result["error"].startswith("couldn't download input /w/in: got 0 of ")
+
+
+@pytest.mark.parametrize("size", [30, 31])
+def test_large_input_replaced_during_download(vm, web, monkeypatch, size):
+    monkeypatch.setattr(agent, "PART", 10)
+    monkeypatch.setattr(agent, "DOWNLOADS", 1)
+    item, serve = vm.input("/w/in", b"a" * 30), agent.urlopen
+
+    def replace(request, **options):
+        reply = serve(request, **options)
+        web.files["w/in"] = b"b" * size
+        return reply
+
+    monkeypatch.setattr(agent, "urlopen", replace)
+    assert vm.run("true", inputs=[item])["error"] == "input /w/in changed after the task started"
 
 
 def test_missing_input(vm, web):

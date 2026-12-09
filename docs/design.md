@@ -48,7 +48,7 @@ A new VM can briefly report `shut_off` before its first boot, so that state coun
 
 ## Worker
 
-**Inputs** are downloaded 8 at a time, with one connection per file. An interrupted download continues from where it stopped. Files from the bucket must have the size the server saw when it signed their links.
+**Inputs** are downloaded over 16 connections. Each connection to R2 reached only about 40 MB/s in our tests, so bucket files over 32 MiB are downloaded in parts. An interrupted download continues from where it stopped. Files from the bucket must have the size the server saw when it signed their links.
 
 **Containers** get the command exactly as the task gives it, with no shell in between. Their filesystem is writable and `/tmp` is on disk, so tasks can install packages and write large temporary files. Folders that hold outputs, volumes or logs are mounted whole. An input file anywhere else is mounted on its own, so it doesn't hide the image's files around it.
 
