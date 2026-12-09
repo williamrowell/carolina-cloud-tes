@@ -15,9 +15,9 @@ from typing import Any
 
 from .access import Access, AccessError, join_s3
 from .api import ApiError, Busy, CarolinaCloud, Unreachable, redact
-from .remote import Remote, RemoteError, SshDown, drop_key, funnel_config, make_key
+from .remote import Remote, RemoteError, SshDown, drop_key, make_key
 from .sizing import Budget, Size, vm_size
-from .store import TERMINAL, Store, now
+from .store import LINKED_INPUTS, Store, now
 
 log = logging.getLogger("ccloud_tes")
 
@@ -32,7 +32,7 @@ class Settings:
     state_dir: Path
     tier: str = "general-purpose"
     max_hours: float = 24
-    poll: float = 10  # seconds between reads of a running task's events
+    poll: float = 10  # seconds between reads of a running task's status
     boot_poll: float = 5
     boot_timeout: float = 900  # for the VM to boot and accept SSH
     setup_timeout: float = 2700
@@ -87,45 +87,14 @@ def public_url_only(text: str) -> str:
     return re.sub(r"(https?://[^\s\"'?]+)\?[^\s\"']*", r"\1", text)
 
 
-def apply_event(task_log: dict[str, Any], event: dict[str, Any]) -> str | None:
-    """Add one Funnel event to a TES task log. Returns the new state if it changed."""
-    kind = event.get("type")
-    if kind == "TASK_STATE":
-        return event.get("state")
-    if kind == "TASK_START_TIME":
-        task_log["start_time"] = event["startTime"]
-    elif kind == "TASK_END_TIME":
-        task_log["end_time"] = event["endTime"]
-    elif kind == "TASK_OUTPUTS":
-        task_log["outputs"] = [
-            {
-                "url": join_s3(*o["url"][5:].split("/", 1)),
-                "path": o["path"],
-                "size_bytes": str(o.get("sizeBytes", 0)),
-            }
-            for o in (event.get("outputs") or {}).get("value", [])
-        ]
-    elif kind == "SYSTEM_LOG":
-        entry = event.get("systemLog") or {}
-        if entry.get("level") in ("error", "warning"):
-            fields = " ".join(f"{k}={v}" for k, v in (entry.get("fields") or {}).items())
-            line = public_url_only(f"{entry['level']}: {entry.get('msg', '')} {fields}".strip())
-            task_log.setdefault("system_logs", []).append(line)
-    elif kind and kind.startswith("EXECUTOR_"):
-        logs = task_log.setdefault("logs", [])
-        index = int(event.get("index") or 0)
-        while len(logs) <= index:
-            logs.append({})
-        key, field, default = {
-            "EXECUTOR_START_TIME": ("start_time", "startTime", None),
-            "EXECUTOR_END_TIME": ("end_time", "endTime", None),
-            "EXECUTOR_EXIT_CODE": ("exit_code", "exitCode", 0),
-            "EXECUTOR_STDOUT": ("stdout", "stdout", ""),
-            "EXECUTOR_STDERR": ("stderr", "stderr", ""),
-        }.get(kind, (None, None, None))
-        if key:
-            logs[index][key] = event.get(field, default)
-    return None
+def apply_status(task_log: dict[str, Any], status: dict[str, Any]) -> None:
+    """Copy the worker's status to a TES task log."""
+    for key in ("start_time", "end_time"):
+        if key in status:
+            task_log[key] = status[key]
+    task_log["logs"] = status["executors"]
+    if status["notes"]:
+        task_log["system_logs"] = [public_url_only(n) for n in status["notes"]]
 
 
 class Runner:
@@ -290,7 +259,7 @@ class Runner:
         remote = self.remote(vm["ssh"], self._keys(vm))
         if vm["stage"] == "setup":
             self._set_up(job, request, vm, remote)
-        return self._watch(job, vm, remote, task_log)
+        return self._watch(job, request, vm, remote, task_log)
 
     def _keys(self, vm: dict[str, Any]) -> Path:
         return self.settings.state_dir / "keys" / vm["name"]
@@ -431,10 +400,8 @@ class Runner:
             try:
                 remote.setup()
                 seconds = int(self.settings.max_hours * 3600)
-                task, creds = self.access.worker_task(job.id, request, seconds)
-                bucket = self.access.bucket
-                config = funnel_config(bucket.endpoint, bucket.region)
-                remote.start({"task": task, "config": config, "env": creds})
+                task, s3 = self.access.worker_task(job.id, request, seconds)
+                remote.start({"task": task, "s3": s3})
                 self.store.update_vm(job.id, stage="started")
                 return
             except SshDown as e:
@@ -444,10 +411,16 @@ class Runner:
                     raise Lost(f"lost contact with VM {vm['name']} during setup: {e}") from e
                 job.pause(self.settings.retry)
 
-    def _watch(self, job: Job, vm: dict[str, Any], remote: Any, task_log: dict[str, Any]) -> str:
-        offset = vm["event_offset"]
+    def _watch(
+        self,
+        job: Job,
+        request: dict[str, Any],
+        vm: dict[str, Any],
+        remote: Any,
+        task_log: dict[str, Any],
+    ) -> str:
         state = self.store.task(job.id)["state"]
-        worker_state = task_log.get("_worker")
+        seen: dict[str, Any] | None = None
         down_since: float | None = None
         next_record = 0.0
         while True:
@@ -455,7 +428,7 @@ class Runner:
             if time.time() > vm["created"] + self.settings.max_hours * 3600:
                 raise TaskFailed(f"task passed the {self.settings.max_hours:g} hour limit per VM")
             try:
-                reply = remote.poll(offset)
+                reply = remote.poll()
             except (SshDown, RemoteError, ValueError) as e:
                 log.warning("task %s: can't read progress: %s", job.id, e)
                 if self._instance(job, vm) is None:
@@ -467,24 +440,15 @@ class Runner:
                 job.pause(self.settings.poll)
                 continue
             down_since = None
-            events = [json.loads(line) for line in reply["events"].splitlines() if line.strip()]
-            for event in events:
-                changed = apply_event(task_log, event)
-                if changed:
-                    worker_state = task_log["_worker"] = changed
-                if event.get("type") == "SYSTEM_LOG":
-                    self.store.record(
-                        job.id, "worker_log", json.loads(public_url_only(json.dumps(event)))
-                    )
-            if worker_state == "RUNNING":
-                state = "RUNNING"  # the worker's final state isn't ours until the VM is gone
-            if events:
-                offset = reply["offset"]
-                self.store.save_progress(job.id, state, task_log, offset)
-            if reply["more"]:
-                continue
+            status = reply["status"]
+            if status and status != seen:
+                seen = status
+                apply_status(task_log, status)
+                if status["state"] == "RUNNING":
+                    state = "RUNNING"
+                self.store.set_state(job.id, state, task_log)
             if reply["result"] is not None:
-                return self._conclude(job, reply["result"], worker_state, task_log)
+                return self._conclude(job, request, reply["result"], status or {}, task_log)
             if not reply["alive"]:
                 raise Lost(f"the worker on VM {vm['name']} stopped without a result")
             if time.monotonic() >= next_record:
@@ -493,17 +457,51 @@ class Runner:
             job.pause(self.settings.poll)
 
     def _conclude(
-        self, job: Job, result: dict[str, Any], state: str | None, task_log: dict[str, Any]
+        self,
+        job: Job,
+        request: dict[str, Any],
+        result: dict[str, Any],
+        status: dict[str, Any],
+        task_log: dict[str, Any],
     ) -> str:
-        task_log.pop("_worker", None)
-        usage = result.get("usage") or {}
+        usage, uploaded = result.get("usage") or {}, result.get("outputs") or []
         self.store.record(job.id, "usage", usage)
-        task_log.setdefault("metadata", {}).update({k: str(v) for k, v in usage.items()})
+        self.store.record(job.id, "worker_log", {"steps": status.get("steps", [])})
+        metadata = task_log.setdefault("metadata", {})
+        metadata.update({k: str(v) for k, v in usage.items()})
+        if result.get("linked_inputs"):
+            metadata[LINKED_INPUTS] = json.dumps(result["linked_inputs"])
+        task_log["outputs"] = [
+            {
+                "url": join_s3(self.access.bucket.name, o["key"]),
+                "path": o["path"],
+                "size_bytes": str(o["size"]),
+            }
+            for o in uploaded
+        ]
         if result.get("error"):
             raise TaskFailed(result["error"])
-        if state not in TERMINAL:
-            raise TaskFailed(f"the worker exited early ({result.get('exit')}): {result.get('log')}")
-        return state
+        if result["state"] == "COMPLETE":
+            self._check_outputs(job, request, uploaded)
+        return result["state"]
+
+    def _check_outputs(
+        self, job: Job, request: dict[str, Any], uploaded: list[dict[str, Any]]
+    ) -> None:
+        deadline = time.monotonic() + self.settings.lost_after
+        while True:
+            try:
+                lost = self.access.lost(request, uploaded)
+                break
+            except AccessError as e:
+                if time.monotonic() > deadline:
+                    raise
+                log.warning("task %s: %s", job.id, e)
+                job.pause(self.settings.retry)
+        if lost:
+            more = f" and {len(lost) - 5} more" if len(lost) > 5 else ""
+            names = ", ".join(lost[:5]) + more
+            raise TaskFailed(f"outputs are missing from the bucket or have the wrong size: {names}")
 
     # destroying VMs
 

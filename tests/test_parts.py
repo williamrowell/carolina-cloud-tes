@@ -4,14 +4,13 @@ import base64
 import hashlib
 import hmac
 import json
-import os
 from datetime import timedelta
 
 import httpx
 import pytest
 from fakes import FakeS3
 
-from ccloud_tes import access, agent, clean
+from ccloud_tes import access, clean
 from ccloud_tes.api import ApiError, Busy, CarolinaCloud, redact
 from ccloud_tes.remote import ssh_target
 from ccloud_tes.runner import public_url_only
@@ -26,7 +25,7 @@ BUCKET = access.Bucket("bkt", "https://acct.r2.cloudflarestorage.com", "auto", "
         ({}, 0, Size(1, 3, 40)),
         ({"cpu_cores": 2, "ram_gb": 3.221225472, "disk_gb": 1.073741824}, 0, Size(2, 4, 40)),
         ({"ram_gb": 3.3}, 100 * GIB, Size(1, 5, 240)),
-        ({"disk_gb": 107.3741824}, 0, Size(1, 3, 220)),
+        ({"disk_gb": 107.3741824}, 0, Size(1, 3, 120)),
     ],
 )
 def test_size(resources, input_bytes, size):
@@ -60,20 +59,42 @@ def test_worker_task_has_no_bucket_keys(monkeypatch):
             {"url": "s3://bkt/in/a%20b", "path": "/w/a b"},
             {"url": "s3://bkt/in/d", "path": "/w/d", "type": "DIRECTORY"},
             {"url": "s3://bkt/in/none", "path": "/w/none", "type": "DIRECTORY"},
+            {"url": "http://127.0.0.1:9/x", "path": "/w/public"},
             {"path": "/w/cmd", "content": "true"},
         ],
         "outputs": [
-            {"url": "s3://bkt/o/1/work", "path": "/w/work", "type": "DIRECTORY"},
-            {"url": "s3://bkt/o/1/stdout", "path": "/w/stdout", "type": "FILE"},
+            {"url": "s3://bkt/o/1/work", "path": "/w/work/", "type": "DIRECTORY"},
+            {"url": "s3://bkt/o/1/std%20out", "path": "//w/stdout"},
         ],
     }
     assert a.input_bytes(request) == 5 + 3
-    task, creds = a.worker_task("t", request, 3600)
+    task, s3 = a.worker_task("t", request, 3600)
     paths = [i["path"] for i in task["inputs"]]
-    assert paths == ["/w/a b", "/w/d/sub/y z", "/w/d/x", "/w/cmd"]
+    assert paths == ["/w/a b", "/w/d/sub/y z", "/w/d/x", "/w/public", "/w/cmd"]
+    assert [i.get("size") for i in task["inputs"]] == [5, 2, 1, None, None]
     assert "/bkt/in/a%20b?" in task["inputs"][0]["url"] and "X-Amz-Sig" in task["inputs"][0]["url"]
-    assert task["volumes"] == ["/w/none"]
-    assert "SK" not in creds.values() and "AWS_SESSION_TOKEN" in creds
+    assert task["volumes"] == ["/w/d", "/w/none"]
+    assert task["outputs"] == [
+        {"path": "/w/work", "key": "o/1/work/", "type": "DIRECTORY"},
+        {"path": "/w/stdout", "key": "o/1/std out", "type": "FILE"},
+    ]
+    assert "SK" not in json.dumps([task, s3]) and s3["token"]
+
+
+def test_lost_outputs(monkeypatch):
+    a = access.Access(BUCKET)
+    fake = FakeS3({"o/work/a b": b"12", "o/work/short": b"1", "o/stdout": b"1"})
+    monkeypatch.setattr(a, "s3", fake)
+    request = {
+        "outputs": [
+            {"url": "s3://bkt/o/work", "path": "/w/work", "type": "DIRECTORY"},
+            {"url": "s3://bkt/o/stdout", "path": "/w/stdout"},
+            {"url": "s3://bkt/o/stderr", "path": "/w/stderr"},
+        ]
+    }
+    sizes = {"work/a b": 2, "work/short": 2, "work/none": 0, "stdout": 1, "stderr": 0}
+    uploaded = [{"path": f"/w/{k}", "key": f"o/{k}", "size": v} for k, v in sizes.items()]
+    assert a.lost(request, uploaded) == ["/w/work/short", "/w/work/none", "/w/stderr"]
 
 
 def test_bucket_must_be_on_r2():
@@ -199,39 +220,3 @@ def test_clean_inputs():
     assert not clean.plan_inputs(s3, "bkt", ["sprocket/inputs"], timedelta(days=9999)).delete
     with pytest.raises(clean.CleanError):
         clean.plan_inputs(s3, "bkt", ["/"], timedelta(days=1))
-
-
-# the VM agent
-
-
-def test_prune(tmp_path):
-    root = tmp_path
-    work = root / "mnt/work"
-    (work / "sub").mkdir(parents=True)
-    (root / "mnt/in").mkdir()
-    (root / "mnt/in/a").write_text("a")
-    (work / "real").write_text("r")
-    good = {"abs": "/mnt/in/a", "rel": "real", "up": "../in/a", "chain": "abs", "dir": "/mnt/in"}
-    bad = {"image": "/usr/bin/python3", "dangling": "nope", "escape": "../../../x", "loop": "loop"}
-    bad |= {"sub/cycle": "..", "host": str(tmp_path / "mnt/in/a")}
-    for name, target in (good | bad).items():
-        os.symlink(target, work / name)
-    os.mkfifo(work / "pipe")
-    agent.prune(str(root), str(work))
-    assert {p.name for p in work.iterdir()} == {*good, "real", "sub"}
-    assert not list((work / "sub").iterdir())
-
-
-def test_poll_returns_whole_lines(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(agent, "HOME", str(tmp_path))
-    monkeypatch.setattr(agent, "MAX_CHUNK", 8)
-
-    def poll(offset):
-        agent.poll(offset)
-        return json.loads(capsys.readouterr().out)
-
-    assert poll(0) == {"events": "", "offset": 0, "more": False, "alive": False, "result": None}
-    (tmp_path / "events.ndjson").write_bytes(b"1\n2\n" + b"3" * 20 + b"\n4")
-    assert poll(0)["events"] == "1\n2\n" and poll(0)["more"]
-    assert poll(4)["events"] == "3" * 20 + "\n"
-    assert poll(25) == {"events": "", "offset": 25, "more": False, "alive": False, "result": None}

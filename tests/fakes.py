@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
+from botocore.exceptions import ClientError
 
 from ccloud_tes.access import Bucket
 from ccloud_tes.api import CarolinaCloud
@@ -84,36 +85,22 @@ class FakeCloud:
             return httpx.Response(200, json=self.vms[name])
 
 
-def events(*items: dict) -> str:
-    return "".join(json.dumps(i) + "\n" for i in items)
-
-
-START = events(
-    {"type": "TASK_STATE", "state": "INITIALIZING"},
-    {"type": "TASK_START_TIME", "startTime": "2026-01-01T00:00:00Z"},
-    {"type": "SYSTEM_LOG", "systemLog": {"level": "info", "msg": "download started",
-     "fields": {"url": "https://b.example/k?X-Amz-Signature=SECRET"}}},
-    {"type": "TASK_STATE", "state": "RUNNING"},
-    {"type": "EXECUTOR_START_TIME", "startTime": "2026-01-01T00:00:01Z"},
-    {"type": "EXECUTOR_STDERR", "stderr": "working\n"},
-)  # fmt: skip
-
-
-def finish(state: str = "COMPLETE", code: int = 0) -> str:
-    return events(
-        {"type": "EXECUTOR_EXIT_CODE", "exitCode": code},
-        {"type": "TASK_OUTPUTS", "outputs": {"value": [
-            {"url": "s3://bkt/out/a b.txt", "path": "/w/a b.txt", "sizeBytes": "3"}]}},
-        {"type": "TASK_END_TIME", "endTime": "2026-01-01T00:00:02Z"},
-        {"type": "TASK_STATE", "state": state},
-    )  # fmt: skip
+def status() -> dict:
+    """A worker that's running its only container."""
+    return {
+        "state": "RUNNING",
+        "start_time": "2026-01-01T00:00:00Z",
+        "steps": [{"time": "2026-01-01T00:00:00Z", "step": "pulling images"}],
+        "executors": [{"start_time": "2026-01-01T00:00:01Z", "stdout": "", "stderr": "working\n"}],
+        "notes": ["see https://b.example/k?X-Amz-Signature=SECRET"],
+    }
 
 
 class FakeVms:
     """What's on the VMs, shared by every connection. Stands in for the Remote class."""
 
     def __init__(self):
-        self.log = START
+        self.status = status()
         self.result: dict | None = None
         self.alive = True
         self.down = False
@@ -141,26 +128,38 @@ class FakeVms:
         self._check()
         self.jobs.append(job)
 
-    def poll(self, offset: int) -> dict:
+    def poll(self) -> dict:
         self._check()
-        result, text = self.result, self.log[offset:]
-        reply = {"events": text, "offset": offset + len(text), "more": False}
-        return {**reply, "alive": self.alive, "result": result}
+        reply = {"alive": self.alive, "result": self.result, "status": self.status}
+        return json.loads(json.dumps(reply))
 
     def finish(self, state: str = "COMPLETE", code: int = 0) -> None:
-        self.log += finish(state, code)
-        self.result = {"exit": 0, "usage": {"peak_memory_bytes": 123}}
+        end = {"end_time": "2026-01-01T00:00:02Z"}
+        executor = {**self.status["executors"][0], **end, "exit_code": code}
+        self.status = {**self.status, **end, "executors": [executor]}
+        outputs = [{"path": "/w/a b.txt", "key": "out/a b.txt", "size": 3}]
+        usage = {"peak_memory_bytes": 123}
+        self.result = {"state": state, "outputs": outputs, "usage": usage, "linked_inputs": {}}
 
 
 class FakeAccess:
     bucket = Bucket("bkt", "https://acct.r2.cloudflarestorage.com", "auto", "AK", "SK")
     size = 0
 
+    def __init__(self):
+        self.checks: list = []  # what each check of the outputs finds, or raises
+
     def input_bytes(self, request: dict) -> int:
         return self.size
 
     def worker_task(self, task_id: str, request: dict, seconds: int):
-        return {"id": task_id, "executors": request["executors"]}, {"AWS_ACCESS_KEY_ID": "x"}
+        return {"id": task_id, "executors": request["executors"]}, {"access_key": "x"}
+
+    def lost(self, request: dict, uploaded: list[dict]) -> list[str]:
+        found = self.checks.pop(0) if self.checks else []
+        if isinstance(found, Exception):
+            raise found
+        return found
 
 
 class FakeS3:
@@ -180,6 +179,11 @@ class FakeS3:
             if k.startswith(Prefix)
         ]
         return [{"Contents": found[i : i + 2]} for i in range(0, len(found), 2)] or [{}]
+
+    def head_object(self, Bucket: str, Key: str) -> dict:
+        if Key not in self.objects:
+            raise ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject")
+        return {"ContentLength": len(self.objects[Key])}
 
     def delete_objects(self, Bucket: str, Delete: dict) -> dict:
         for item in Delete["Objects"]:

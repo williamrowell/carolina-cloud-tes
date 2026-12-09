@@ -4,8 +4,9 @@ import json
 
 import httpx
 import pytest
-from fakes import START
+from fakes import status
 
+from ccloud_tes.access import AccessError
 from ccloud_tes.remote import RemoteError, SshDown
 
 
@@ -116,15 +117,35 @@ def test_own_network_outage_is_not_a_lost_vm(rig):
     r.reach("COMPLETE")
 
 
-@pytest.mark.parametrize("error", ["couldn't pull image nope", None])
-def test_worker_failure(rig, error):
+def test_worker_failure(rig):
     r = rig()
     r.submit()
     r.reach("RUNNING")
-    r.vms.result = {"error": error} if error else {"exit": 2, "log": "panic"}
+    r.vms.result = {"state": "SYSTEM_ERROR", "error": "couldn't pull image nope"}
     task = r.reach("SYSTEM_ERROR")
-    assert (error or "panic") in task["log"]["system_logs"][-1]
+    assert task["log"]["system_logs"][-1] == "couldn't pull image nope"
     gone(r)
+
+
+def test_outputs_do_not_match_the_bucket(rig):
+    r = rig()
+    r.access.checks = [AccessError("offline"), ["/w/a b.txt"]]
+    r.submit()
+    r.reach("RUNNING")
+    r.vms.finish()
+    message = r.reach("SYSTEM_ERROR")["log"]["system_logs"][-1]
+    assert "missing from the bucket" in message and "/w/a b.txt" in message
+    gone(r)
+
+
+def test_bucket_check_waits_out_an_outage(rig):
+    r = rig(lost_after=10)
+    r.access.checks = [AccessError("offline")] * 3
+    r.submit()
+    r.reach("RUNNING")
+    r.vms.finish()
+    r.reach("COMPLETE")
+    assert not r.access.checks
 
 
 def test_setup_failure_and_retry(rig):
@@ -298,7 +319,7 @@ def test_restart_while_running(rig):
     r.restart(r.vms.finish)
     task = r.reach("COMPLETE")
     assert len(r.cloud.created) == 1 and len(r.vms.jobs) == 1
-    assert task["log"]["start_time"] == json.loads(START.splitlines()[1])["startTime"]
+    assert task["log"]["start_time"] == status()["start_time"]
     gone(r)
 
 
@@ -329,7 +350,7 @@ def test_crash_during_create(rig):
     r.reach("RUNNING")
 
     def forget():
-        r.store.update_vm("t1", stage="creating", ssh=None, created=None, event_offset=0)
+        r.store.update_vm("t1", stage="creating", ssh=None, created=None)
         r.store.set_state("t1", "QUEUED", {})
 
     r.restart(forget)

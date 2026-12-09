@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 TERMINAL = {"COMPLETE", "EXECUTOR_ERROR", "SYSTEM_ERROR", "CANCELED", "PREEMPTED"}
+# where a task's log says which outputs are links to inputs, for the miniwdl plugin
+LINKED_INPUTS = "_linked_inputs"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -28,8 +30,7 @@ CREATE TABLE IF NOT EXISTS vms (
   stage TEXT NOT NULL,
   size TEXT NOT NULL,
   ssh TEXT,
-  created REAL,
-  event_offset INTEGER NOT NULL DEFAULT 0
+  created REAL
 );
 CREATE TABLE IF NOT EXISTS metadata (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -41,6 +42,10 @@ CREATE TABLE IF NOT EXISTS metadata (
 CREATE INDEX IF NOT EXISTS metadata_task ON metadata(task_id);
 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
 """
+
+
+# raise this when the server can no longer follow tasks started by the version before
+VERSION = 1
 
 
 def now() -> str:
@@ -153,17 +158,19 @@ class Store:
         names = ", ".join(f"{k} = ?" for k in values)
         self._run(f"UPDATE vms SET {names} WHERE task_id = ?", *values.values(), task_id)
 
-    def save_progress(self, task_id: str, state: str, log: dict[str, Any], offset: int) -> None:
-        """Save events and how far we've read them together, so none is applied twice."""
-        with self._lock:
-            self._db.execute("BEGIN")
-            try:
-                self.set_state(task_id, state, log)
-                self.update_vm(task_id, event_offset=offset)
-                self._db.execute("COMMIT")
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
+    def upgrade(self) -> list[str]:
+        """Mark the database as ours, unless an older version left tasks that we can't follow.
+
+        Returns the IDs of those tasks.
+        """
+        if self._run("PRAGMA user_version")[0][0] >= VERSION:
+            return []
+        started = [v["task_id"] for v in self.live_vms() if v["stage"] in ("setup", "started")]
+        unfinished = set(self.unfinished())
+        old = [t for t in started if t in unfinished and "_final" not in self.task(t)["log"]]
+        if not old:
+            self._run(f"PRAGMA user_version = {VERSION}")
+        return old
 
     def live_vms(self) -> list[dict[str, Any]]:
         rows = self._run("SELECT task_id FROM vms WHERE stage != 'gone'")

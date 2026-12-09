@@ -73,12 +73,20 @@ def serve(args: argparse.Namespace) -> None:
     except BlockingIOError:
         sys.exit(f"Another ccloud-tes server is using {args.state_dir}.")
 
+    store = Store(args.state_dir / "tasks.db")
+    old = store.upgrade()
+    if old:
+        sys.exit(
+            "An earlier version of ccloud-tes started these tasks, and this version can't follow"
+            f" them: {', '.join(old)}.\nTheir VMs may still be running and billing. Start the"
+            " earlier version again and let the tasks finish, or cancel them. Then start this one."
+        )
+
     cloud = get_cloud(args)
     bucket = get_bucket(args, cloud)
     access = Access(bucket, scoped=args.vm_credentials == "scoped")
     access.check()
     account = cloud.whoami()
-    store = Store(args.state_dir / "tasks.db")
     store.record(None, "account", redact(account))
     caps = (account.get("limits") or {}).get("account_caps") or {}
     budget = Budget(caps.get("cpus"), caps.get("ram"), caps.get("disk"))
@@ -197,6 +205,8 @@ def show(args: argparse.Namespace) -> None:
         return
     print(f"{task['id']}  {task['state']}  {task['request'].get('name', '')}")
     for key, value in sorted({**task["log"].get("metadata", {}), **cost}.items()):
+        if key.startswith("_"):
+            continue
         # plain decimals: small floats print as 1e-05
         print(f"  {key}: {f'{value:.6f}' if key == 'vm_estimated_cost_usd' else value}")
     for executor in task["log"].get("logs", []):

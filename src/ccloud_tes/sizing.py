@@ -27,8 +27,7 @@ def vm_size(resources: dict[str, Any], input_bytes: int) -> Size:
     cpus = max(1, _ceil(resources.get("cpu_cores") or 1))
     ram_gb = resources.get("ram_gb")
     ram = _ceil(ram_gb * GB / GIB) if ram_gb else 2
-    # Funnel copies the outputs before it uploads them, so requested disk counts twice
-    requested = 2 * (resources.get("disk_gb") or 0) * GB / GIB
+    requested = (resources.get("disk_gb") or 0) * GB / GIB
     disk = _ceil(max(requested, 2 * input_bytes / GIB + 20))
     size = Size(cpus, max(1, ram) + 1, disk + 20)
     if size.cpus > MAX_CPUS or size.ram > MAX_RAM_GIB or size.disk > MAX_DISK_GIB:

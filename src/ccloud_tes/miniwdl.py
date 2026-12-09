@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import re
 import secrets
 import shlex
+import shutil
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -26,7 +28,7 @@ from WDL.runtime.task_container import TaskContainer
 
 from .access import join_s3, list_keys, s3_client, split_s3
 from .clean import MINIWDL_MARK, OUTPUTS_FILE
-from .store import TERMINAL
+from .store import LINKED_INPUTS, TERMINAL
 
 GIB = 1024**3
 DEFAULT_MEMORY = 2 * GIB
@@ -211,6 +213,7 @@ class TesContainer(TaskContainer):
                 files += [(os.path.join(folder, n), os.path.join(target, n)) for n in names]
                 if not names and not subfolders:
                     empty.append(target)
+        self._hosts = {inside: host for host, inside in files}
         with ThreadPoolExecutor(8) as pool:
             urls = list(pool.map(lambda f: self._storage.upload(f[0]), files))
         inputs = [{"url": u, "path": f[1], "type": "FILE"} for u, f in zip(urls, files)]
@@ -308,11 +311,27 @@ class TesContainer(TaskContainer):
             raise Error.RuntimeError(f"TES task {task_id} ended as {state}: {messages}")
         try:
             storage.download_folder(f"{prefix}work/", self.host_work_dir())
+            self._restore_links(json.loads((entry.get("metadata") or {}).get(LINKED_INPUTS, "{}")))
             storage.download(f"{prefix}stdout.txt", self.host_stdout_txt())
             storage.download(f"{prefix}stderr.txt", self.host_stderr_txt())
         except (ClientError, BotoCoreError, OSError) as e:
             raise Error.RuntimeError(f"couldn't download task outputs from {url}: {e}") from e
         return entry["logs"][-1]["exit_code"]
+
+    def _restore_links(self, linked: dict[str, str]) -> None:
+        """Put the original inputs where the task linked to them, since those weren't uploaded."""
+        work = f"{self.container_dir}/work/"
+        for link, source in linked.items():
+            rel = link.removeprefix(work)
+            if rel == link or ".." in rel.split("/"):
+                raise Error.RuntimeError(f"unsafe output file name: {link}")
+            target = os.path.join(self.host_work_dir(), rel)
+            original = os.path.realpath(self._hosts[source])
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            try:
+                os.link(original, target)  # miniwdl refuses symlinks that leave the work folder
+            except OSError:
+                shutil.copy2(original, target)
 
     def _wait(
         self, logger: logging.Logger, terminating: Callable[[], bool], task_id: str
